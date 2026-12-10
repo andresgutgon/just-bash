@@ -19,6 +19,7 @@ import type {
   FeatureCoverageWriter,
   TraceCallback,
 } from "../types.js";
+import type { DeferredTruncations } from "./deferred-truncation.js";
 import type { ProcessSubstitutionEntry } from "./process-substitution.js";
 
 export type InterpreterExecOptions = Omit<CommandExecOptions, "cwd"> & {
@@ -509,6 +510,11 @@ export interface InterpreterContext {
    * sandbox async context. Used to fail closed on context-loss bugs.
    */
   requireDefenseContext?: boolean;
+  /**
+   * Present when `deferRedirectTruncation` is on: the pending truncations of
+   * the simple commands that are still running.
+   */
+  deferredTruncations?: DeferredTruncations;
   /**
    * Bootstrap JavaScript code for js-exec.
    * Threaded through the context chain instead of shell env.

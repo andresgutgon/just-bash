@@ -335,6 +335,36 @@ const fs = new MountableFs({
 });
 ```
 
+### Deferred Redirect Truncation
+
+By default, `cmd > file` empties `file` when the redirection opens and writes the output when the command finishes: two writes. `cmd >> file` also appends an empty string at open. On a filesystem where each write is a remote round trip, a new version, or a checked transaction, this has costs:
+
+- Each redirection to an existing file costs an extra write.
+- If the filesystem rejects the second write (for example, a revision conflict because another writer changed the file), the first write already emptied the file.
+- The empty append of `>>` can be a full read-modify-write on the backend, and the backend can refuse it before the command runs.
+
+`deferRedirectTruncation: true` makes a simple command write an existing target once:
+
+```typescript
+import { Bash, InMemoryFs } from "just-bash";
+
+// Use your own filesystem here, for example one that versions every write.
+const bash = new Bash({ fs: new InMemoryFs(), deferRedirectTruncation: true });
+await bash.exec("echo hi > notes.txt"); // one writeFile("notes.txt", "hi\n")
+await bash.exec("true > notes.txt"); // one writeFile("notes.txt", "")
+```
+
+- `>`, `>|`, `&>`, and `2>` on an existing file do not empty it at open. The first output written to the file replaces its content. A file that gets no output, also when the command fails, is emptied when the command finishes.
+- `>>` on an existing file does not write the empty append that only creates the file.
+- A new file is still created when the redirection opens.
+- `< file` or `<> file` on a pending target empties it first, so `cat > f < f` reads an empty file, as in bash. A nested command (function body, `eval`, `source`, `bash -c`) that opens a pending target also empties it first.
+- Compound commands (`{ ...; } > f`, loops), redirections on a function definition, numeric descriptors (`3> f`), and `exec > f` keep the default behavior.
+
+The option is off by default because it is not exactly bash:
+
+- A command can read the old content of its own output target. `cat f > f` keeps `f`, and `sort f > f` sorts it in place; bash empties `f` in both cases. The same applies to commands that copy or move the target, such as `cp f g > f`.
+- An error that only a write can detect, such as `EACCES` on an existing file, is reported after the command ran, not before.
+
 ## Optional Capabilities
 
 ### Network Access

@@ -65,6 +65,7 @@ import {
   executeUntil,
   executeWhile,
 } from "./control-flow.js";
+import type { DeferredTruncations } from "./deferred-truncation.js";
 import {
   ArithmeticError,
   BadSubstitutionError,
@@ -143,6 +144,8 @@ export interface InterpreterOptions {
    * When true, fail closed if execution occurs outside defense async context.
    */
   requireDefenseContext?: boolean;
+  /** Pending output truncations, present when deferral is on */
+  deferredTruncations?: DeferredTruncations;
   /** Bootstrap JavaScript code for js-exec */
   jsBootstrapCode?: string;
   /** Tool invoker hook for js-exec's `tools` proxy */
@@ -174,6 +177,7 @@ export class Interpreter {
       requireDefenseContext: options.requireDefenseContext ?? false,
       jsBootstrapCode: options.jsBootstrapCode,
       invokeTool: options.invokeTool,
+      deferredTruncations: options.deferredTruncations,
     };
   }
 
@@ -625,7 +629,12 @@ export class Interpreter {
         },
       );
     } catch (error) {
-      transaction?.finish();
+      if (transaction) {
+        // A command that ended by an error (`exit > f`) still empties the
+        // targets whose truncation was deferred, as the open did in bash.
+        await transaction.truncateRemaining().catch(() => {});
+        transaction.finish();
+      }
       if (error instanceof GlobError) {
         // GlobError from failglob should return exit code 1 with error message
         return failure(error.stderr);
@@ -873,6 +882,7 @@ export class Interpreter {
       commandName === "exec"
         ? EXEC_REDIRECTION_POLICY
         : SIMPLE_REDIRECTION_POLICY,
+      { deferTruncation: commandName !== "exec" },
     );
     onTransaction(transaction);
     const preparedRedirections = await transaction.prepare(stdin);
@@ -909,6 +919,7 @@ export class Interpreter {
       if (commandIsOnlyExpansions) {
         // No args - treat as a no-op that reports the status of a command
         // substitution in the word (`$(exit 42)` is 42) and 0 otherwise.
+        await transaction.truncateRemaining();
         transaction.finish();
         return result(
           "",
@@ -917,6 +928,7 @@ export class Interpreter {
         );
       }
       // Literal empty command name - command not found
+      await transaction.truncateRemaining();
       transaction.finish();
       return failure("bash: : command not found\n", 127);
     }

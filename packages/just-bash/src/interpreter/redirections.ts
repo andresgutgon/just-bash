@@ -19,6 +19,10 @@ import {
 } from "../encoding.js";
 import type { ExecResult } from "../types.js";
 import {
+  type DeferredTruncationScope,
+  truncateRemaining,
+} from "./deferred-truncation.js";
+import {
   ControlFlowError,
   ErrexitError,
   ExecutionLimitError,
@@ -135,7 +139,15 @@ type RedirectSink =
   | { kind: "invalid-output"; fd: 1 | 2 }
   | { kind: "discard" };
 
-type PreparedOutputRoutes = { stdout: RedirectSink; stderr: RedirectSink };
+type PreparedOutputRoutes = {
+  stdout: RedirectSink;
+  stderr: RedirectSink;
+  /**
+   * Paths this command opened with `>` but has not truncated yet
+   * (`deferRedirectTruncation`). Output delivery empties the rest.
+   */
+  deferred?: DeferredTruncationScope;
+};
 type OutputFdEntry = Extract<FdEntry, { kind: "output" | "dup-out" }>;
 
 function descriptorSink(source: PreparedDupSource, fd: 1 | 2): RedirectSink {
@@ -176,10 +188,16 @@ type RedirectionTransactionState = {
   fdVariableEnv: Map<string, string | undefined>;
   nextFd: number | undefined;
   policy: RedirectionPolicy;
+  deferred: DeferredTruncationScope | undefined;
 };
 
 export type RedirectionTransaction = {
   prepare: (inheritedStdin?: string) => Promise<PreparedRedirections>;
+  /**
+   * Empty the targets whose truncation is still deferred. Output delivery
+   * does this; call it on paths that end the command without delivery.
+   */
+  truncateRemaining: () => Promise<void>;
   finish: () => void;
 };
 
@@ -240,6 +258,7 @@ async function openOutputEntry(
   append: boolean,
   isClobber: boolean,
   handleWriteError = true,
+  deferred?: DeferredTruncationScope,
 ): Promise<
   { entry: OutputFdEntry; error?: never } | { entry?: never; error: ExecResult }
 > {
@@ -264,7 +283,14 @@ async function openOutputEntry(
     return { entry: { kind: "dup-out", sourceFd: 2 } };
   }
   try {
-    if (append) await ctx.fs.appendFile(filePath, "", "binary");
+    // A truncation another running command deferred happens first, so this
+    // open sees the file as it would in bash.
+    await ctx.deferredTruncations?.settle(ctx.fs, filePath, deferred);
+    if (deferred && (await ctx.fs.exists(filePath))) {
+      // Keep the content until output arrives: the first write to the path
+      // replaces it, and a path with no output is emptied at the end.
+      if (!append) deferred.add(filePath);
+    } else if (append) await ctx.fs.appendFile(filePath, "", "binary");
     else await ctx.fs.writeFile(filePath, "", "binary");
   } catch (error) {
     const code = getErrorCode(error);
@@ -290,6 +316,7 @@ async function readInputEntry(
 ): Promise<{ entry?: FdEntry; error?: ExecResult }> {
   const filePath = ctx.fs.resolvePath(ctx.state.cwd, target);
   try {
+    await ctx.deferredTruncations?.settle(ctx.fs, filePath);
     const content =
       filePath === DEV_NULL ? "" : await ctx.fs.readFile(filePath);
     return readwrite
@@ -397,6 +424,7 @@ async function prepareRedirectionsWithState(
       },
       2,
     ),
+    deferred: transaction.deferred,
   };
   const setOutputRoute = (fd: number | null, sink: RedirectSink): void => {
     if (fd === 1) outputRoutes.stdout = sink;
@@ -899,7 +927,14 @@ async function prepareRedirectionsWithState(
             index,
           );
         }
-        const opened = await openOutputEntry(ctx, target, false, false, false);
+        const opened = await openOutputEntry(
+          ctx,
+          target,
+          false,
+          false,
+          false,
+          transaction.deferred,
+        );
         if (opened.error) return fail(opened.error, index);
         const entry = opened.entry;
         const sink = openedOutputSink(entry);
@@ -1023,6 +1058,7 @@ async function prepareRedirectionsWithState(
         redir.operator === ">>" || redir.operator === "&>>",
         redir.operator === ">|",
         false,
+        transaction.deferred,
       );
       if (opened.error) return fail(opened.error, index);
       const entry = opened.entry;
@@ -1048,6 +1084,8 @@ async function prepareRedirectionsWithState(
     } else if (redir.operator === "<") {
       const filePath = ctx.fs.resolvePath(ctx.state.cwd, target);
       try {
+        // `cmd > f < f` reads an empty file, as in bash.
+        await ctx.deferredTruncations?.settle(ctx.fs, filePath);
         const content =
           filePath === DEV_NULL
             ? ""
@@ -1088,7 +1126,14 @@ export function createRedirectionTransaction(
   ctx: InterpreterContext,
   redirections: RedirectionNode[],
   policy: RedirectionPolicy,
+  options: { deferTruncation?: boolean } = {},
 ): RedirectionTransaction {
+  // Only a simple command defers: its output is delivered once, at the end.
+  const registry =
+    options.deferTruncation && policy === "scoped"
+      ? ctx.deferredTruncations
+      : undefined;
+  const deferred = registry?.openScope();
   const state: RedirectionTransactionState = {
     numericSnapshot: new Map(),
     fdVariableSnapshot: new Map(),
@@ -1097,14 +1142,19 @@ export function createRedirectionTransaction(
     fdVariableEnv: new Map(),
     nextFd: ctx.state.nextFd,
     policy,
+    deferred,
   };
   let finished = false;
   return {
     prepare: (inheritedStdin = "") =>
       prepareRedirectionsWithState(ctx, redirections, inheritedStdin, state),
+    truncateRemaining: async () => {
+      if (deferred) await truncateRemaining(ctx.fs, deferred);
+    },
     finish: () => {
       if (finished) return;
       finished = true;
+      if (deferred) registry?.closeScope(deferred);
       if (policy !== "persistent") {
         restoreFds(ctx, state.numericSnapshot);
       }
@@ -1215,6 +1265,19 @@ export async function withPreparedRedirections(
   }
 }
 
+/**
+ * A descriptor opened earlier (`exec 4> f`) appends to its file, so a
+ * truncation of that file that is still deferred happens first.
+ */
+async function settleDescriptor(
+  ctx: InterpreterContext,
+  entry: FdEntry,
+): Promise<void> {
+  if (entry.kind === "output") {
+    await ctx.deferredTruncations?.settle(ctx.fs, entry.path);
+  }
+}
+
 export async function applyRedirections(
   ctx: InterpreterContext,
   result: ExecResult,
@@ -1283,7 +1346,10 @@ export async function applyRedirections(
       content: string,
       encoding: "binary" | "utf8",
     ) => {
-      if (sink.append) {
+      // The first write to a path with a deferred truncation replaces the
+      // content, even through an append route (`> f >> f`).
+      const truncate = outputRoutes.deferred?.delete(sink.path) === true;
+      if (sink.append && !truncate) {
         await ctx.fs.appendFile(sink.path, content, encoding);
       } else {
         await ctx.fs.writeFile(sink.path, content, encoding);
@@ -1303,6 +1369,7 @@ export async function applyRedirections(
         if (fd1Sink.kind === "file") {
           await deliverToFile(fd1Sink, combined, getStdoutEncoding(combined));
         } else {
+          await settleDescriptor(ctx, fd1Sink.source.entry);
           await writeFdEntry(
             ctx,
             fd1Sink.source.entry,
@@ -1335,6 +1402,7 @@ export async function applyRedirections(
             );
             break;
           case "descriptor":
+            await settleDescriptor(ctx, sink.source.entry);
             await writeFdEntry(
               ctx,
               sink.source.entry,
@@ -1350,6 +1418,10 @@ export async function applyRedirections(
         }
       }
     }
+  }
+
+  if (outputRoutes.deferred) {
+    await truncateRemaining(ctx.fs, outputRoutes.deferred);
   }
 
   const finalResult = makeResult(stdout, stderr, exitCode);

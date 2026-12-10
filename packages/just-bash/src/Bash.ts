@@ -37,6 +37,7 @@ import {
   mapToRecordWithExtras,
   mergeToNullPrototype,
 } from "./helpers/env.js";
+import { DeferredTruncations } from "./interpreter/deferred-truncation.js";
 import {
   ArithmeticError,
   ExecutionAbortedError,
@@ -276,6 +277,25 @@ export interface BashOptions {
     uid?: number;
     gid?: number;
   };
+  /**
+   * Defer the truncation done by `>`, `>|`, `&>` and `2>` on an existing file
+   * until the command writes its output. Off by default.
+   *
+   * By default `cmd > file` empties `file` when the redirection opens, then
+   * writes the output when the command finishes. On a remote, versioned or
+   * revision-checked filesystem that is an extra write, and if the second
+   * write fails the file stays empty. With this option a simple command
+   * writes each existing target once: the output replaces the content, and a
+   * target that gets no output is emptied when the command finishes. `>>` on
+   * an existing file also skips its empty append. A new file is still
+   * created when the redirection opens.
+   *
+   * This differs from bash: the command can read the old content of its own
+   * output target, so `cat f > f` keeps `f` (bash empties it). Compound
+   * commands, function definitions, numeric descriptors (`3> f`) and
+   * `exec > f` keep the default behavior.
+   */
+  deferRedirectTruncation?: boolean;
 }
 
 export interface ExecOptions {
@@ -338,6 +358,7 @@ export class Bash {
   private logger?: BashLogger;
   private defenseInDepthConfig?: DefenseInDepthConfig | boolean;
   private coverageWriter?: FeatureCoverageWriter;
+  private deferredTruncations?: DeferredTruncations;
   private jsBootstrapCode?: string;
   private invokeToolFn?: (
     path: string,
@@ -413,6 +434,9 @@ export class Bash {
 
     // Store coverage writer if provided (for fuzzing instrumentation)
     this.coverageWriter = options.coverage;
+    if (options.deferRedirectTruncation) {
+      this.deferredTruncations = new DeferredTruncations();
+    }
 
     // Initialize interpreter state
     this.state = {
@@ -906,6 +930,7 @@ export class Bash {
             requireDefenseContext: defenseBox?.isEnabled() === true,
             jsBootstrapCode: this.jsBootstrapCode,
             invokeTool: this.invokeToolFn,
+            deferredTruncations: this.deferredTruncations,
           };
 
           const interpreter = new Interpreter(interpreterOptions, execState);
